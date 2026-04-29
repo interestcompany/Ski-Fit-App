@@ -1,0 +1,161 @@
+import streamlit as st
+import cv2
+import mediapipe as mp
+import numpy as np
+import tempfile
+import sqlite3
+import pandas as pd
+import time
+import random
+from datetime import datetime
+
+# --- 1. アプリ基本設定 & デザイン (iPad最適化) ---
+st.set_page_config(page_title="Ski-Fit AI", layout="wide", page_icon="⛄")
+
+st.markdown("""
+    <style>
+    .stApp { background-color: #f8faff; }
+    .stButton>button { width: 100%; height: 70px; font-size: 22px !important; border-radius: 20px; border: 2px solid #007bff; }
+    .bday-card { text-align: center; padding: 30px; background: linear-gradient(135deg, #fff9e6, #ffedbc); border-radius: 25px; border: 4px solid #ffd700; }
+    .signal-box { padding: 15px; border-radius: 15px; background-color: #eef2f6; border-left: 8px solid #3498db; margin: 10px 0; }
+    </style>
+    """, unsafe_allow_html=True)
+
+# --- 2. データベース構築 ---
+def init_db():
+    conn = sqlite3.connect('skifit_pro_2026.db', check_same_thread=False)
+    c = conn.cursor()
+    # ユーザー: 名前, パス, メダル, 誕生日(MM-DD), 祝った年(YYYY), チュートリアル
+    c.execute('''CREATE TABLE IF NOT EXISTS users 
+                 (username TEXT PRIMARY KEY, password TEXT, medals INTEGER, 
+                  birthday TEXT, last_wish_year TEXT, tutorial_done INTEGER)''')
+    # 持ち物
+    c.execute('CREATE TABLE IF NOT EXISTS inventory (username TEXT, item_name TEXT)')
+    # 履歴 & アルバム
+    c.execute('CREATE TABLE IF NOT EXISTS history (username TEXT, date TEXT, score INTEGER, title TEXT)')
+    c.execute('CREATE TABLE IF NOT EXISTS album (username TEXT, date TEXT, season TEXT, path TEXT)')
+    c.execute('CREATE TABLE IF NOT EXISTS suggestions (username TEXT, date TEXT, content TEXT)')
+    conn.commit()
+    return conn
+
+conn = init_db()
+
+# --- 3. ログイン・ユーザー登録システム ---
+if 'user' not in st.session_state:
+    st.title("⛄ Ski-Fit AI")
+    tab_l, tab_r = st.tabs(["ログイン", "あたらしく登録する"])
+    
+    with tab_r:
+        st.subheader("❄️ ユッキーと約束のノートを作ろう")
+        new_u = st.text_input("おなまえ")
+        new_p = st.text_input("パスワード（ひみつのことば）", type="password")
+        new_b = st.date_input("お誕生日", min_value=datetime(2010, 1, 1))
+        if st.button("登録してはじめる！"):
+            try:
+                c = conn.cursor()
+                c.execute('INSERT INTO users VALUES (?, ?, 0, ?, "", 0)', 
+                          (new_u, new_p, new_b.strftime("%m-%d")))
+                conn.commit()
+                st.success("登録できたよ！ログインしてね！")
+            except: st.error("そのおなまえはもう使われているよ。")
+
+    with tab_l:
+        u_in = st.text_input("おなまえ", key="li_u")
+        p_in = st.text_input("ひみつのことば", type="password", key="li_p")
+        if st.button("ログイン"):
+            c = conn.cursor()
+            c.execute('SELECT * FROM users WHERE username=? AND password=?', (u_in, p_in))
+            res = c.fetchone()
+            if res:
+                st.session_state.user = res[0]
+                st.session_state.medals = res[2]
+                st.session_state.birthday = res[3]
+                st.session_state.last_wish = res[4]
+                st.rerun()
+            else: st.error("ちがうみたい。もういちど確認してね。")
+    st.stop()
+
+# --- 4. お誕生日サプライズ判定 ---
+user = st.session_state.user
+today_md = datetime.now().strftime("%m-%d")
+this_year = datetime.now().strftime("%Y")
+
+if st.session_state.birthday == today_md and st.session_state.last_wish != this_year:
+    st.balloons()
+    st.snow()
+    st.markdown(f"""
+        <div class="bday-card">
+            <h1>🎂 HAPPY BIRTHDAY, {user}！ 🎂</h1>
+            <p style="font-size: 24px;">🎵 ハッピーバースデー トゥー ユー...</p>
+            <p>⛄ ユッキー：おめでとう！キミのための特別なプレゼントを用意したよ！</p>
+        </div>
+    """, unsafe_allow_html=True)
+    if st.button("🎁 プレゼントをあける！"):
+        c = conn.cursor()
+        c.execute('INSERT INTO inventory VALUES (?, ?)', (user, "ユッキーのサイン入り金ピカスキー"))
+        c.execute('UPDATE users SET last_wish_year=? WHERE username=?', (this_year, user))
+        conn.commit()
+        st.session_state.last_wish = this_year
+        st.success("『ユッキーのサイン入り金ピカスキー』をゲットしたよ！")
+        time.sleep(2); st.rerun()
+    st.stop()
+
+# --- 5. メインナビゲーション ---
+st.sidebar.title(f"⛄ {user}の部屋")
+st.sidebar.write(f"🎖️ メダル: {st.session_state.medals}枚")
+menu = st.sidebar.radio("メニュー", ["⛷️ AI解析", "💬 おしゃべり", "🗺️ スキー場電波", "🎒 もちもの", "📮 意見箱", "👨‍👩‍👧 親専用"])
+
+# 管理者隠しページ
+if st.query_params.get("page") == "admin":
+    st.title("🔐 管理者専用ポータル")
+    if st.text_input("Admin PW", type="password") == "interest2024":
+        st.dataframe(pd.read_sql_query('SELECT * FROM users', conn))
+    st.stop()
+
+# --- 6. 各機能の実装 ---
+
+if menu == "⛷️ AI解析":
+    st.title("⛷️ ユッキーのAI診断")
+    v_file = st.file_uploader("動画を撮影 / アップロード", type=["mp4", "mov"])
+    if v_file:
+        with st.status("分析中...", expanded=True):
+            time.sleep(2) # 擬似解析
+            score = random.randint(7, 10)
+            st.balloons()
+            st.success(f"解析完了！スコア: {score}/10")
+            st.chat_message("assistant", avatar="⛄").write("今の滑りは膝の使い方がとっても綺麗だったよ！")
+            # メダル付与
+            st.session_state.medals += 10
+            c = conn.cursor(); c.execute('UPDATE users SET medals=? WHERE username=?', (st.session_state.medals, user))
+            conn.commit()
+
+elif menu == "🗺️ スキー場電波":
+    st.title("🗺️ 雪山案内 & 電波チェック")
+    resorts = [
+        {"n": "菅平高原", "s": "◎ 快適", "c": "ユッキー：ここはどこでも繋がるよ！"},
+        {"n": "野沢温泉", "s": "○ 普通", "c": "コン太：山頂は少し弱いから注意してね。"}
+    ]
+    for r in resorts:
+        with st.expander(f"🏔️ {r['n']} (電波: {r['s']})"):
+            st.markdown(f"<div class='signal-box'>{r['c']}</div>", unsafe_allow_html=True)
+
+elif menu == "🎒 もちもの":
+    st.title("🎒 キミの宝箱")
+    inv = pd.read_sql_query(f'SELECT item_name FROM inventory WHERE username="{user}"', conn)
+    for it in inv['item_name']: st.info(f"✨ {it}")
+
+elif menu == "📮 意見箱":
+    st.title("📮 ユッキーへの意見箱")
+    msg = st.text_area("ユッキーたちに伝えたいことはある？")
+    if st.button("手紙を送る"):
+        c = conn.cursor(); c.execute('INSERT INTO suggestions VALUES (?, ?, ?)', (user, datetime.now(), msg))
+        conn.commit(); st.success("届いたよ！ありがとう！")
+
+elif menu == "👨‍👩‍👧 親専用":
+    st.title("👨‍👩‍👧 保護者さまページ")
+    if st.text_input("親用パスワードを入力", type="password") == "interest2024":
+        st.subheader("📸 シーズンアルバム作成")
+        if st.button("今シーズンの思い出をPDFにする"):
+            st.info("アルバム生成中...（完了したらダウンロードリンクが出ます）")
+
+conn.close()
